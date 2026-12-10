@@ -53,6 +53,30 @@ async function llmReply(userText, history) {
   return text;
 }
 
+// A general chat call for the other AI features (discussion hosts). Returns
+// the text, or null when no LLM is configured or the call fails.
+export async function llmChat(system, messages, { maxTokens = 220, temperature = 0.8 } = {}) {
+  if (!process.env.CUPID_LLM_URL || !process.env.CUPID_LLM_KEY) return null;
+  try {
+    const res = await fetch(process.env.CUPID_LLM_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${process.env.CUPID_LLM_KEY}` },
+      body: JSON.stringify({
+        model: process.env.CUPID_LLM_MODEL || "gpt-4o-mini",
+        messages: [{ role: "system", content: system }, ...messages],
+        max_tokens: maxTokens,
+        temperature,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json())?.choices?.[0]?.message?.content?.trim() || null;
+  } catch (err) {
+    console.warn("[cupid] LLM call failed:", err.message);
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Heuristic brain
 // ---------------------------------------------------------------------------

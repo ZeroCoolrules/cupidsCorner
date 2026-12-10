@@ -73,6 +73,17 @@ Two members' answers give a score once they share at least 8 questions. Closenes
 
 API: `GET /api/quiz`, `PUT /api/quiz/answers`, `GET /api/users/:id/compatibility`, admin `GET /api/admin/quiz/insights`. Code and the question list are in `server/questionnaire.js`; table `quiz_answers`.
 
+## Joining, seeking and the launch community
+
+Built so the site can open with real members only and still have something to do on day one.
+
+- **Joining** (`server/onboarding.js`): sign-up takes a date of birth (`birthdate`, `YYYY-MM-DD`) and works the age out on the server. `PUT /api/me/seeking` stores what a member wants: age range, how far they will look, six words for themselves and six for a partner. `GET /api/onboarding` is the checklist (seeking, questionnaire with at least `ONBOARD_QUIZ_MIN` answers, default 20, about, photo) and `GET /api/me/match-report` is a plain-language read-back for the member.
+- **Ranking**: the age range is a hard filter both ways. Wanted qualities, same state and "outside where I said I'd look" move the score (`seekingFit` in `server/matching.js`). A questionnaire answer marked "Must match" that two people are far apart on sends that person to the bottom of the list.
+- **Demo members** (`server/demo.js`): `GET /api/admin/demo-members` lists accounts that have a seed username and still the seed password; `POST /api/admin/demo-members/purge` with `{ "confirm": "REMOVE" }` deletes them, the rooms they opened and the chats left empty.
+- **House rooms, events, discussions** (`server/community.js`): eight named rooms always exist. Admins schedule events (`POST /api/admin/events`, with `repeatWeeks`); members RSVP and walk into the event's room from `EVENT_OPEN_MINUTES` (default 10) before the start. Discussions are topics with replies, reports go to the normal queue.
+- **AI hosts**: Cupid, Juno and Miles open the starter topics, reply when a thread is quiet and ask a question in an idle house room. They are always labelled "AI host", are not members, and cannot be matched or messaged. No account on the site pretends to be a real single. `AI_HOSTS=0` turns them off. They use `CUPID_LLM_URL` / `CUPID_LLM_KEY` when set and a built-in question bank otherwise.
+- **ID check before camera** (`server/idcheck.js`): with `STRIPE_SECRET_KEY` set and Identity enabled in Stripe, a member must pass a one-time government ID check before broadcasting in a room, event, call or live stream. Without it they can still come in, chat and watch. The Stripe webhook needs the `identity.verification_session.verified` and `identity.verification_session.requires_input` events. `ID_CHECK_FOR_CAMERA=0` turns it off. An ID showing under 18 suspends the account.
+
 ## DatingPro bridge
 
 This brings members of a PG Dating Pro site (the `pg_*` tables, e.g. Cupid's Point) into cupidsCorner. They sign in with their **DatingPro email (or nickname) and their existing password**. Dating Pro stores bcrypt hashes, and the import copies them as they are.
