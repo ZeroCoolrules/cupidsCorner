@@ -14,6 +14,7 @@ import {
   getOrCreateRoomCall,
   liveRoomStatus,
   moderateRoomCall,
+  setCallPublishing,
   createLiveCall,
   setLiveCohost,
   endLiveCall,
@@ -69,6 +70,10 @@ import { initExtras, registerExtrasRoutes, albumPhotosOf, trackAvatar, applyRefe
 import { initMeetups, registerMeetupRoutes } from "./meetups.js";
 import { initQuestionnaire, registerQuestionnaireRoutes, quizAnswersOf, quizAnswersFor, compareAnswers } from "./questionnaire.js";
 import { initCampaigns, registerCampaignRoutes, applyCampaign } from "./campaigns.js";
+import { initOnboarding, registerOnboardingRoutes, ageFromBirthdate, saveBirthdate, prefsOf, prefsFor } from "./onboarding.js";
+import { initCommunity, registerCommunityRoutes, roomStarterFor, isHouseRoom } from "./community.js";
+import { registerDemoRoutes } from "./demo.js";
+import { initIdCheck, registerIdCheckRoutes, handleIdentityEvent, canBroadcast, ID_CHECK_NEEDED } from "./idcheck.js";
 
 // Array helpers for async callbacks (DB calls are async).
 const mapAsync = (arr, fn) => Promise.all(arr.map(fn));
@@ -154,6 +159,9 @@ await initExtras();
 await initMeetups();
 await initQuestionnaire();
 await initCampaigns();
+await initOnboarding();
+await initCommunity();
+await initIdCheck();
 
 const app = express();
 // Route handlers are async (the database is); pass their errors to the
@@ -217,6 +225,7 @@ app.post("/api/billing/webhook", express.raw({ type: "application/json" }), asyn
   } catch (err) {
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
+  if (await handleIdentityEvent(event)) return res.json({ received: true });
   if (event.type === "checkout.session.completed") {
     const session = event.data.object;
     const userId = Number(session.metadata?.userId);
@@ -478,8 +487,8 @@ const q = {
   `),
   publicRoomsRanked: db.prepare(`
     SELECT *, (boosted_until IS NOT NULL AND boosted_until > datetime('now')) AS is_boosted
-    FROM conversations WHERE type = 'room'
-    ORDER BY is_boosted DESC, id DESC
+    FROM conversations WHERE type = 'room' AND is_public = 1
+    ORDER BY is_boosted DESC, id ASC
   `),
   addReaction: db.prepare(
     "INSERT INTO message_reactions (conversation_id, message_id, user_id, emoji) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING"
@@ -639,7 +648,6 @@ app.post("/api/auth/signup", authLimiter, async (req, res) => {
     username,
     password,
     displayName,
-    age,
     gender = "",
     orientation = "",
     bio = "",
@@ -649,11 +657,18 @@ app.post("/api/auth/signup", authLimiter, async (req, res) => {
     interests = [],
     acceptTerms = false,
   } = req.body || {};
+  let { age } = req.body || {};
 
   if (!username || !password || !displayName) {
     return res
       .status(400)
       .json({ error: "username, password and displayName are required" });
+  }
+  // A date of birth, when sent, decides the age. Older apps send only an age.
+  const birthdate = req.body?.birthdate ? String(req.body.birthdate).trim() : "";
+  if (birthdate) {
+    age = ageFromBirthdate(birthdate);
+    if (age === null) return res.status(400).json({ error: "Enter your date of birth as month, day and year." });
   }
   const tooYoung = ageError(age);
   if (tooYoung) return res.status(400).json({ error: tooYoung });
@@ -687,6 +702,7 @@ app.post("/api/auth/signup", authLimiter, async (req, res) => {
     avatar_color: String(avatarColor),
     interests: JSON.stringify(Array.isArray(interests) ? interests : []),
   });
+  if (birthdate) await saveBirthdate(userId, birthdate);
   await ensureAiConversation(userId);
   // An invite code is optional and never blocks a sign-up.
   const welcomeSparks = await applyReferral(userId, req.body?.referralCode, { q });
@@ -794,20 +810,25 @@ app.delete("/api/me/photo", auth, async (req, res) => {
 
 // Permanently deletes the account and everything that cascades from it
 // (profile, swipes, matches, messages, gifts, reports they made...).
+// Removes an account, its uploaded files and (by cascade) everything it owns.
+async function deleteAccount(userId) {
+  const profile = await q.profileById.get(userId);
+  if (profile?.photo_url) fs.unlink(path.join(uploadsDir, path.basename(profile.photo_url)), () => {});
+  for (const v of await q.verificationsFor.all(userId)) {
+    fs.unlink(path.join(verificationsDir, path.basename(v.selfie_file)), () => {});
+  }
+  for (const url of [...(await feedPhotosOf(userId)), ...(await albumPhotosOf(userId))]) {
+    fs.unlink(path.join(uploadsDir, path.basename(url)), () => {});
+  }
+  await q.deleteUser.run(userId);
+}
+
 app.delete("/api/me", auth, async (req, res) => {
   const user = await q.userById.get(req.userId);
   if (!bcrypt.compareSync(String(req.body?.password || ""), user.password_hash)) {
     return res.status(401).json({ error: "That password isn't right." });
   }
-  const profile = await q.profileById.get(req.userId);
-  if (profile?.photo_url) fs.unlink(path.join(uploadsDir, path.basename(profile.photo_url)), () => {});
-  for (const v of await q.verificationsFor.all(req.userId)) {
-    fs.unlink(path.join(verificationsDir, path.basename(v.selfie_file)), () => {});
-  }
-  for (const url of [...(await feedPhotosOf(req.userId)), ...(await albumPhotosOf(req.userId))]) {
-    fs.unlink(path.join(uploadsDir, path.basename(url)), () => {});
-  }
-  await q.deleteUser.run(req.userId);
+  await deleteAccount(req.userId);
   res.json({ ok: true });
 });
 
@@ -1241,8 +1262,12 @@ app.get("/api/discover", auth, async (req, res) => {
     return fit?.ready ? fit : null;
   };
 
+  // "What I'm seeking": age range both ways, distance, wanted qualities.
+  const myPrefs = await prefsOf(req.userId);
+  const poolPrefs = await prefsFor(pool.map((c) => c.user_id));
+
   const ranked = pool
-    .map((c) => ({ c, s: scoreCandidate(me, c, Math.random, quizFit(c)) }))
+    .map((c) => ({ c, s: scoreCandidate(me, c, Math.random, quizFit(c), { mine: myPrefs, theirs: poolPrefs.get(Number(c.user_id)) || null }) }))
     .filter((x) => x.s)
     .sort((a, b) => b.s.score - a.s.score)
     .slice(0, 25);
@@ -1589,6 +1614,7 @@ app.get("/api/rooms", auth, async (req, res) => {
     amIMember: !!(await q.isMember.get(c.id, req.userId)),
     createdBy: c.created_by ? await publicUser(c.created_by) : null,
     boosted: !!c.is_boosted,
+    house: await isHouseRoom(c.id),
     live: live[String(c.id)] || null,
   }));
   // Boosted rooms stay on top; within each group, rooms with people on cam
@@ -1637,23 +1663,32 @@ app.post("/api/rooms", auth, async (req, res) => {
   res.json({ room: { ...await conversationView(await q.convById.get(id), req.userId), memberCount: 1, amIMember: true } });
 });
 
+// Puts a member in a room (public room or an event's room). Returns
+// { error, status } instead of throwing when they can't come in.
+async function joinRoom(id, userId) {
+  const conv = await q.convById.get(id);
+  if (!conv || conv.type !== "room") return { error: "no such room", status: 404 };
+  if (await q.isRoomBanned.get(id, userId)) {
+    return { error: "The host has removed you from this room.", status: 403 };
+  }
+  if (!await q.isMember.get(id, userId)) {
+    // A quiet house room gets a question from Cupid before the hello.
+    const starter = await roomStarterFor(id);
+    await q.insertMember.run(id, userId);
+    const members = await q.membersOf.all(id);
+    // Rooms nobody made (house rooms) get their chat channel on first use.
+    await safeStream(() => syncChannel({ conversationId: id, type: "room", title: conv.title, members, createdById: conv.created_by ?? userId }));
+    await safeStream(() => getOrCreateRoomCall(id, members, conv.created_by ?? userId));
+    await announce(id, `${(await publicUser(userId)).displayName} joined the room.`);
+    if (starter) await announce(id, starter);
+  }
+  return { ok: true };
+}
+
 app.post("/api/rooms/:id/join", auth, async (req, res) => {
   const id = Number(req.params.id);
-  const conv = await q.convById.get(id);
-  if (!conv || conv.type !== "room") return res.status(404).json({ error: "no such room" });
-  if (await q.isRoomBanned.get(id, req.userId)) {
-    return res.status(403).json({ error: "The host has removed you from this room." });
-  }
-
-  if (!await q.isMember.get(id, req.userId)) {
-    await q.insertMember.run(id, req.userId);
-    const members = await q.membersOf.all(id);
-    await safeStream(() =>
-      addChannelMember(id, members.find((m) => m.user_id === req.userId))
-    );
-    await safeStream(() => getOrCreateRoomCall(id, members, conv.created_by ?? req.userId));
-    await announce(id, `${(await publicUser(req.userId)).displayName} joined the room.`);
-  }
+  const joined = await joinRoom(id, req.userId);
+  if (joined.error) return res.status(joined.status).json({ error: joined.error });
   res.json({
     room: {
       ...await conversationView(await q.convById.get(id), req.userId),
@@ -1672,7 +1707,9 @@ app.post("/api/rooms/:id/moderate", auth, async (req, res) => {
   const id = Number(req.params.id);
   const conv = await q.convById.get(id);
   if (!conv || conv.type !== "room") return res.status(404).json({ error: "no such room" });
-  if (conv.created_by !== req.userId) return res.status(403).json({ error: "only the host can do that" });
+  // House rooms have no member as host, so admins run them.
+  const isHost = conv.created_by === req.userId || (conv.created_by == null && isAdmin(req.username));
+  if (!isHost) return res.status(403).json({ error: "only the host can do that" });
   const action = String(req.body?.action || "");
   if (!ROOM_MOD_ACTIONS.has(action)) return res.status(400).json({ error: "unknown action" });
   const targetId = Number(req.body?.userId);
@@ -1773,6 +1810,7 @@ app.post("/api/live", auth, async (req, res) => {
       error: "Going live needs video. Add STREAM_API_KEY and STREAM_API_SECRET (free at https://dashboard.getstream.io).",
     });
   }
+  if (!await canBroadcast(req.userId)) return res.status(403).json(ID_CHECK_NEEDED);
   const title = String(req.body?.title || "").trim().slice(0, 80);
   if (!title) return res.status(400).json({ error: "give your stream a title" });
 
@@ -1807,6 +1845,7 @@ app.post("/api/live/:id/cohosts", auth, async (req, res) => {
   const targetId = Number(req.body?.userId);
   const target = targetId && targetId !== req.userId ? await publicUser(targetId) : null;
   if (!target || await hostBlocksViewer(row, targetId)) return res.status(400).json({ error: "pick someone else" });
+  if (!await canBroadcast(targetId)) return res.status(400).json({ error: `${target.displayName} needs to finish their ID check before going on camera.` });
   if ((await liveQ.cohosts.all(row.id)).length >= MAX_LIVE_COHOSTS) {
     return res.status(400).json({ error: `Up to ${MAX_LIVE_COHOSTS} co-hosts per stream.` });
   }
@@ -1912,7 +1951,15 @@ app.post("/api/conversations/:id/call", auth, async (req, res) => {
   }
   const members = await q.membersOf.all(id);
   const call = await getOrCreateRoomCall(id, members, req.userId);
-  res.json(call);
+  // No ID check yet: they can come in and watch, but not broadcast.
+  const canPublish = await canBroadcast(req.userId);
+  try {
+    await setCallPublishing(id, req.userId, canPublish);
+  } catch (err) {
+    console.warn("[stream] could not set publishing:", err.message);
+    if (!canPublish) return res.status(502).json({ error: "Video is having trouble. Try again in a moment." });
+  }
+  res.json({ ...call, canPublish });
 });
 
 // ---------------------------------------------------------------------------
@@ -1986,6 +2033,15 @@ registerCampaignRoutes(app, { auth, adminOnly });
 
 // The compatibility questionnaire (see questionnaire.js).
 registerQuestionnaireRoutes(app, { auth, adminOnly, q, rateLimit });
+
+// Joining: what a member is seeking, the checklist, their written summary.
+registerOnboardingRoutes(app, { auth, q, rateLimit });
+// House rooms, scheduled events, discussions and the AI hosts.
+registerCommunityRoutes(app, { auth, adminOnly, isAdmin, q, rateLimit, publicUser, joinRoom });
+// ID check before going on camera.
+registerIdCheckRoutes(app, { auth, rateLimit });
+// Finding and removing the seed's demo members.
+registerDemoRoutes(app, { auth, adminOnly, deleteAccount });
 
 // ---------------------------------------------------------------------------
 // paid API (x402): pay-per-call compatibility scoring

@@ -24,6 +24,15 @@ export const WEIGHTS = {
   ageGapMax: -20,
   // Questionnaire fit: a 50% fit is neutral, 100% adds this much, 0% takes it away.
   quizFit: 20,
+  // A "must match" answer the two of them are far apart on. Never hides the
+  // person (a small site can't afford empty decks) but sends them to the bottom.
+  mustMatchClash: -18,
+  mustMatchClashMax: -45,
+  // "What I'm seeking": each quality one wants that the other says they have.
+  wantedTrait: 4,
+  wantedTraitMax: 16,
+  sameState: 5,
+  outsideArea: -15, // they are outside where I said I would look
   jitter: 4, // small randomness so the deck isn't identical every visit
 };
 
@@ -78,10 +87,13 @@ const parseList = (json) => {
 // c.is_premium, c.report_count. Returns null when the candidate is filtered.
 // quiz: the result of compareAnswers() for this pair when both have answered
 // enough of the questionnaire, otherwise null.
-export function scoreCandidate(me, c, rand = Math.random, quiz = null) {
+// seeking: { mine, theirs } from match_prefs (see onboarding.js), either may be null.
+export function scoreCandidate(me, c, rand = Math.random, quiz = null, seeking = null) {
   if (!c.age || c.age < 18) return null;
   if ((c.report_count || 0) >= REPORTS_TO_HIDE) return null;
   if (!wants(me.orientation, me.gender, c.gender) || !wants(c.orientation, c.gender, me.gender)) return null;
+  const fit = seekingFit(me, c, seeking?.mine, seeking?.theirs);
+  if (!fit) return null;
 
   let score = 40;
   const reasons = [];
@@ -129,10 +141,46 @@ export function scoreCandidate(me, c, rand = Math.random, quiz = null) {
     const best = [...quiz.areas].sort((a, b) => b.percent - a.percent)[0];
     // Leads the list: it is the most considered reason we have.
     if (quiz.percent >= 70 && best) reasons.unshift(`You line up on ${best.title.toLowerCase()}`);
+    if (quiz.clashes) score += Math.max(WEIGHTS.mustMatchClashMax, quiz.clashes * WEIGHTS.mustMatchClash);
   }
+
+  score += fit.bonus;
+  reasons.push(...fit.reasons);
 
   score += rand() * WEIGHTS.jitter;
   return { score, reasons: reasons.slice(0, 3), quizPercent: quiz?.ready ? quiz.percent : undefined };
+}
+
+// How two members' "what I'm seeking" answers fit. Returns null when one of
+// them is outside the other's age range (a hard filter, both ways), otherwise
+// a bonus and the reasons to show. Members who haven't answered pass through.
+export function seekingFit(me, c, mine, theirs) {
+  const inRange = (prefs, age) => !prefs || !age || (age >= prefs.ageMin && age <= prefs.ageMax);
+  if (!inRange(mine, c.age) || !inRange(theirs, me.age)) return null;
+
+  let bonus = 0;
+  const reasons = [];
+  const same = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+  const sameCity = same(me.city, c.city);
+  const sameState = same(mine?.state, theirs?.state);
+  if (sameState && !sameCity) {
+    bonus += WEIGHTS.sameState;
+    reasons.push(`Also in ${theirs.state}`);
+  }
+  // Outside where either of them said they would look.
+  const outside = (prefs) =>
+    (prefs?.distance === "city" && !sameCity) || (prefs?.distance === "state" && !sameState && !sameCity);
+  if (outside(mine)) bonus += WEIGHTS.outsideArea;
+  if (outside(theirs)) bonus += WEIGHTS.outsideArea;
+
+  const hits = (wanted, has) => (wanted || []).filter((t) => (has || []).includes(t));
+  const iGet = hits(mine?.wants, theirs?.traits);
+  const theyGet = hits(theirs?.wants, mine?.traits);
+  if (iGet.length || theyGet.length) {
+    bonus += Math.min(WEIGHTS.wantedTraitMax, ((iGet.length + theyGet.length) / 2) * WEIGHTS.wantedTrait);
+    if (iGet.length) reasons.push(`${iGet.slice(0, 2).join(" and ")}, like you asked for`);
+  }
+  return { bonus, reasons };
 }
 
 // Turns a raw rank score into the 0-100 "match %" shown on the card.

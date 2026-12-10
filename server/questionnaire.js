@@ -249,7 +249,10 @@ export function compareAnswers(mine, theirs) {
     .slice(0, 5)
     .map((s) => ({ key: s.question.key, text: s.question.text, area: s.question.area, mustHave: matters(s) === 3 }));
 
-  return { ready: true, percent: pct(pair(shared)), shared: shared.length, areas, strengths, talkAbout };
+  // "Must match" for at least one of them, and they are far apart.
+  const clashes = shared.filter((s) => matters(s) === 3 && s.close <= 0.34).length;
+
+  return { ready: true, percent: pct(pair(shared)), shared: shared.length, areas, strengths, talkAbout, clashes };
 }
 
 export function registerQuestionnaireRoutes(app, { auth, adminOnly, q: queries, rateLimit }) {

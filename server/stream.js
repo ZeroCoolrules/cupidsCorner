@@ -185,6 +185,20 @@ export async function getOrCreateRoomCall(conversationId, members, createdById) 
   return { callType: "default", callId };
 }
 
+// Lets a member broadcast in a conversation's call, or takes that away so
+// they can only watch. Used for the ID check: no check, no camera.
+const PUBLISH_PERMISSIONS = ["send-audio", "send-video", "screenshare"];
+
+export async function setCallPublishing(conversationId, userId, allowed) {
+  const c = getClient();
+  if (!c) return;
+  const call = c.video.call("default", `conv-${conversationId}`);
+  await call.updateUserPermissions({
+    user_id: String(userId),
+    ...(allowed ? { grant_permissions: PUBLISH_PERMISSIONS } : { revoke_permissions: PUBLISH_PERMISSIONS }),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Live broadcasts (Go Live) — one host plus up to a few co-hosts publish,
 // everyone else watches. Uses Stream's "livestream" call type: members with
